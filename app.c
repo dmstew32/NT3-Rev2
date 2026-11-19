@@ -93,8 +93,8 @@
 
 // Recovery when the stack is stuck in SL_ZIGBEE_JOINING_NETWORK (seen on the
 // Twitch): count join attempts that find it stuck, leave at 20, reboot at 24.
-#define STUCK_JOINING_LEAVE_COUNT  (20U)
-#define STUCK_JOINING_RESET_COUNT  (24U)
+#define STUCK_JOINING_LEAVE_COUNT  (8U)
+#define STUCK_JOINING_RESET_COUNT  (10U)
 #define COMMISSIONING_WAIT_FOR_RESET_MS (1000UL)   // check again while a factory reset runs
 
 #define PRINT_NWK_PARAMS
