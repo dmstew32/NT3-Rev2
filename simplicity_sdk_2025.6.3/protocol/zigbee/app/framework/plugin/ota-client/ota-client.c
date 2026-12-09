@@ -1186,17 +1186,36 @@ static sl_zigbee_af_status_t commandParse(bool defaultResponse,
       // the sender of an accepted notify as our OTA server - it is one by
       // definition - so no discovery broadcast is needed at all.
       //
-      // Only the first accepted server is adopted: once a server is known
-      // the state moves past DISCOVER_SERVER, later notifies from other
-      // servers are either ignored (GET_SERVER_EUI and beyond) or answered
-      // by querying the already-adopted server (QUERY_NEXT_IMAGE), and
-      // commands from non-adopted servers are rejected above.  So there is
-      // no switching between servers mid-download.
-      if (currentBootloadState != BOOTLOAD_STATE_QUERY_NEXT_IMAGE) {
-        if (currentBootloadState > BOOTLOAD_STATE_DISCOVER_SERVER) {
+      // Switching servers while idle: in QUERY_NEXT_IMAGE (server known, no
+      // download in progress) an accepted notify from a DIFFERENT server
+      // proves that server has an image for us, so we adopt it in place of
+      // the current one.  Otherwise, with two OTA servers on the network,
+      // whichever notified first would keep every device and the second
+      // could never update them.  To switch, a broadcast must name our
+      // image type (payload type >= 2); a unicast is always honored.
+      // A notify from our current server is handled by imageNotifyParse()
+      // below, as before.
+      //
+      // From GET_SERVER_EUI through the download, verify and upgrade
+      // states, notifies from other servers are ignored and commands from
+      // them are rejected above, so a download never changes server partway.
+      if (currentBootloadState != BOOTLOAD_STATE_QUERY_NEXT_IMAGE
+          || message->source != serverNodeId) {
+        bool switching = (currentBootloadState == BOOTLOAD_STATE_QUERY_NEXT_IMAGE);
+        if (currentBootloadState > BOOTLOAD_STATE_DISCOVER_SERVER
+            && !switching) {
           otaPrintln("Got unexpected %s.  Ignored.",
                      "Image notify");
           return SL_ZIGBEE_ZCL_STATUS_FAILURE;
+        }
+        if (switching && broadcast
+            && sl_zigbee_af_get_int8u(message->buffer, index, message->bufLen)
+               < IMAGE_NOTIFY_MFG_AND_IMAGE_TYPE) {
+          otaPrintln("Image notify from 0x%04X doesn't name an image type; "
+                     "staying with OTA server 0x%04X",
+                     message->source,
+                     serverNodeId);
+          return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
         }
         #ifdef IGNORE_LOOPBACK_SERVER
         if (message->source == sl_zigbee_af_get_node_id()) {
@@ -1535,10 +1554,15 @@ static void adaptivAdoptNotifyServer(sl_802154_short_addr_t nodeId,
                                      uint8_t endpoint,
                                      bool delay)
 {
+  if (currentBootloadState == BOOTLOAD_STATE_QUERY_NEXT_IMAGE) {
+    otaPrintln("Switching OTA Server from 0x%04X", serverNodeId);
+  }
   serverNodeId = nodeId;
   serverEndpoint = endpoint;
   errors = 0;
   waitingForResponse = false;
+  // A query to the previous server may have been scheduled; this replaces it.
+  adaptivDelayedQueryPending = false;
   otaPrintln("Setting OTA Server to 0x%04X (from Image notify)", serverNodeId);
 
   if (!delay) {
@@ -1759,10 +1783,32 @@ static sl_zigbee_af_status_t queryNextImageResponseParse(uint8_t* buffer,
     // If the server's image is not newer, the stored image will be verified
     // instead of downloading the server's image
     uint32_t currentOffset;
+#ifdef ADAPTIV_LIGHT
+    // currentDownloadFile still holds our running image info (set by
+    // queryNextImage() from the version info callback), and totalImageSize
+    // the size of the server's image.  The storage check below overwrites
+    // both with the stored image's header, so keep them for startDownload().
+    sl_zigbee_af_ota_image_id_t runningImage = currentDownloadFile;
+    uint32_t serverImageSize = totalImageSize;
+#endif // ADAPTIV_LIGHT
     sl_zigbee_af_ota_storage_status_t
       otaStatus = sl_zigbee_af_ota_storage_check_temp_data_cb(&currentOffset,
                                                               &totalImageSize,
                                                               &currentDownloadFile);
+#ifdef ADAPTIV_LIGHT
+    // A stored image with the version we are already running is the image
+    // we were upgraded with.  Installing it would change nothing, so don't
+    // verify it (if it fails, we'd send Upgrade End Request INVALID_IMAGE
+    // and wait a full query period).  Download the server's image instead;
+    // startDownload() erases storage first.
+    if (otaStatus == SL_ZIGBEE_AF_OTA_STORAGE_SUCCESS
+        && currentDownloadFile.firmwareVersion == runningImage.firmwareVersion) {
+      otaPrintln("Stored image is the running version (0x%08X); downloading 0x%08X instead.",
+                 currentDownloadFile.firmwareVersion,
+                 imageId.firmwareVersion);
+      otaStatus = SL_ZIGBEE_AF_OTA_STORAGE_ERROR;
+    }
+#endif // ADAPTIV_LIGHT
     if (otaStatus == SL_ZIGBEE_AF_OTA_STORAGE_SUCCESS
         && imageId.firmwareVersion <= currentDownloadFile.firmwareVersion) {
       otaPrintln("Found fully downloaded file in storage (version 0x%08X).",
@@ -1770,6 +1816,11 @@ static sl_zigbee_af_status_t queryNextImageResponseParse(uint8_t* buffer,
       updateImageTypeIdAttribute(currentDownloadFile.imageTypeId);
       continueImageVerification(SL_ZIGBEE_AF_IMAGE_UNKNOWN);
     } else {
+#ifdef ADAPTIV_LIGHT
+      // Download the server's image with its own size, not the stored one's.
+      currentDownloadFile = runningImage;
+      totalImageSize = serverImageSize;
+#endif // ADAPTIV_LIGHT
       startDownload(imageId.firmwareVersion);
     }
     return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
