@@ -349,6 +349,30 @@ static sl_zigbee_af_status_t imageNotifyParse(bool broadcast,
                                               uint8_t* buffer,
                                               uint8_t index,
                                               uint8_t length);
+#ifdef ADAPTIV_LIGHT
+// A broadcast Image Notify reaches every device at the same moment.  To avoid
+// flooding the network:
+//  - The payload (mfg ID / image type / version / query jitter) is checked
+//    before anything is sent, so devices the image isn't for stay quiet.
+//  - The sender of a matching Image Notify is adopted as the OTA server, so
+//    no broadcast Match Descriptor discovery is needed.
+//  - The first transmission that follows (IEEE address request and/or
+//    Query Next Image request) is spread out with a random delay.
+#define ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S  120   // 1-120 s before first request
+static uint16_t adaptivRandomDelaySeconds(uint16_t maxSeconds);
+static void adaptivAdoptNotifyServer(sl_802154_short_addr_t nodeId,
+                                     uint8_t endpoint,
+                                     bool delay);
+static bool adaptivBroadcastImageNotifyAccepted(uint8_t* buffer,
+                                                uint8_t index,
+                                                uint8_t length);
+// Set while the GET_SERVER_EUI state is waiting out the random delay before
+// the server EUI lookup (rather than waiting for an IEEE address response).
+static bool adaptivEuiLookupPending = false;
+// Set while a Query Next Image request is waiting out the random delay after
+// a broadcast Image Notify.  Further notifies don't reschedule it.
+static bool adaptivDelayedQueryPending = false;
+#endif // ADAPTIV_LIGHT
 static sl_zigbee_af_status_t queryNextImageResponseParse(uint8_t* buffer,
                                                          uint8_t index,
                                                          uint8_t length);
@@ -613,6 +637,14 @@ static void otaClientTick(void)
       startServerDiscovery();
       break;
     case BOOTLOAD_STATE_GET_SERVER_EUI:
+#ifdef ADAPTIV_LIGHT
+      if (adaptivEuiLookupPending) {
+        // Random delay after adopting the Image Notify sender has expired.
+        adaptivEuiLookupPending = false;
+        euiLookup();
+        break;
+      }
+#endif // ADAPTIV_LIGHT
       euiLookupErrorOccurred();
       break;
     case BOOTLOAD_STATE_QUERY_NEXT_IMAGE:
@@ -789,6 +821,10 @@ void sli_zigbee_af_ota_client_stop(void)
   recordUpgradeStatus(BOOTLOAD_STATE_NONE);
   waitingForResponse = false;
   discoverBusy = false;
+#ifdef ADAPTIV_LIGHT
+  adaptivEuiLookupPending = false;
+  adaptivDelayedQueryPending = false;
+#endif // ADAPTIV_LIGHT
   sl_zigbee_zcl_deactivate_client_tick(myEndpoint, ZCL_OTA_BOOTLOAD_CLUSTER_ID);
 }
 
@@ -1139,6 +1175,67 @@ static sl_zigbee_af_status_t commandParse(bool defaultResponse,
   switch (commandId) {
     case ZCL_IMAGE_NOTIFY_COMMAND_ID: {
       bool broadcast = (SL_ZIGBEE_INCOMING_UNICAST != message->type);
+#ifdef ADAPTIV_LIGHT
+      // Stock behavior: when no OTA server is known yet (NONE, DELAY or
+      // DISCOVER_SERVER), any Image Notify immediately starts a broadcast
+      // Match Descriptor discovery, without looking at the payload.  On a
+      // large network every device does this at once and the network floods,
+      // and devices of other image types end up querying the server too.
+      // Instead: ignore broadcasts that aren't for our image (mfg ID / image
+      // type / same version) or that lose the query jitter draw, and adopt
+      // the sender of an accepted notify as our OTA server - it is one by
+      // definition - so no discovery broadcast is needed at all.
+      //
+      // Only the first accepted server is adopted: once a server is known
+      // the state moves past DISCOVER_SERVER, later notifies from other
+      // servers are either ignored (GET_SERVER_EUI and beyond) or answered
+      // by querying the already-adopted server (QUERY_NEXT_IMAGE), and
+      // commands from non-adopted servers are rejected above.  So there is
+      // no switching between servers mid-download.
+      if (currentBootloadState != BOOTLOAD_STATE_QUERY_NEXT_IMAGE) {
+        if (currentBootloadState > BOOTLOAD_STATE_DISCOVER_SERVER) {
+          otaPrintln("Got unexpected %s.  Ignored.",
+                     "Image notify");
+          return SL_ZIGBEE_ZCL_STATUS_FAILURE;
+        }
+        #ifdef IGNORE_LOOPBACK_SERVER
+        if (message->source == sl_zigbee_af_get_node_id()) {
+          return SL_ZIGBEE_ZCL_STATUS_NOT_AUTHORIZED;
+        }
+        #endif // IGNORE_LOOPBACK_SERVER
+        if (ignoreNonTrustCenter && message->source != 0x0000) {
+          otaPrintln("Ignoring 0x%04X OTA server in search of TC",
+                     message->source);
+          return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+        }
+        if (broadcast
+            && !adaptivBroadcastImageNotifyAccepted(message->buffer,
+                                                    index,
+                                                    message->bufLen)) {
+          return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+        }
+        if (discoverBusy) {
+          // A periodic/start-up Match Descriptor discovery is already in
+          // flight; let it finish rather than racing it.
+          otaPrintln("Image notify: server discovery already in progress");
+          return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+        }
+        if (!broadcast) {
+          sendStatus = sl_zigbee_af_send_default_response(message, SL_ZIGBEE_ZCL_STATUS_SUCCESS);
+          if (SL_STATUS_OK != sendStatus) {
+            otaPrintln("OTA: failed to send %s response: 0x%02X",
+                       "default",
+                       sendStatus);
+          }
+        }
+        // A unicast notify is addressed to this device only (no flood risk),
+        // so proceed right away, as the spec asks.
+        adaptivAdoptNotifyServer(message->source,
+                                 message->apsFrame->sourceEndpoint,
+                                 broadcast);
+        return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+      }
+#else  // ADAPTIV_LIGHT
       if (currentBootloadState != BOOTLOAD_STATE_QUERY_NEXT_IMAGE) {
         if (currentBootloadState < BOOTLOAD_STATE_DISCOVER_SERVER) {
           // If the server wants us to upgrade before we complete our discovery
@@ -1170,6 +1267,7 @@ static sl_zigbee_af_status_t commandParse(bool defaultResponse,
           return SL_ZIGBEE_ZCL_STATUS_FAILURE;
         }
       }
+#endif // ADAPTIV_LIGHT
       if (!broadcast) {
         sendStatus = sl_zigbee_af_send_default_response(message, SL_ZIGBEE_ZCL_STATUS_SUCCESS);
         if (SL_STATUS_OK != sendStatus) {
@@ -1389,12 +1487,149 @@ static sl_zigbee_af_status_t imageNotifyParse(bool broadcast,
   }
 
   sendQuery:
+#ifdef ADAPTIV_LIGHT
+  // A matching broadcast reaches every device of this type at once; spread
+  // the Query Next Image requests out.  We are already in the
+  // QUERY_NEXT_IMAGE state, so the tick handler sends the query when the
+  // timer expires.  Unicast notifies still query immediately.
+  // If a delayed query is already pending from an earlier notify, keep that
+  // delay rather than rescheduling (a server repeating its notify would
+  // otherwise keep pushing the query back).
+  if (broadcast) {
+    uint16_t delaySeconds;
+    if (adaptivDelayedQueryPending) {
+      otaPrintln("Image notify: query next image already scheduled");
+      return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+    }
+    delaySeconds = adaptivRandomDelaySeconds(ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S);
+    otaPrintln("Image notify: sending query next image in %d s",
+               delaySeconds);
+    adaptivDelayedQueryPending = true;
+    setTimer((uint32_t)delaySeconds * MILLISECOND_TICKS_PER_SECOND);
+    return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
+  }
+#endif // ADAPTIV_LIGHT
   // By saying "timeout reached" we want to indicate that a new query should kick off
   // immediately.
   queryNextImage(SEND_QUERY_NOW,
                  false);  // query error occurred?
   return SL_ZIGBEE_ZCL_STATUS_SUCCESS;
 }
+
+#ifdef ADAPTIV_LIGHT
+// Returns a random delay in the range 1..maxSeconds.
+static uint16_t adaptivRandomDelaySeconds(uint16_t maxSeconds)
+{
+  return (uint16_t)get_random_number((uint32_t)maxSeconds + 1UL, 1UL);
+}
+
+// Use the sender of an Image Notify as our OTA server instead of discovering
+// one with a broadcast Match Descriptor request.  Then look up the server's
+// EUI64 (from local tables, or with a unicast IEEE address request) and
+// continue as after a normal discovery: determineNextState() resumes a
+// partial download or sends the Query Next Image request.
+// If 'delay' is set, everything that transmits waits a random
+// 1..ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S seconds first, so that a broadcast
+// notify doesn't make every device transmit at once.
+static void adaptivAdoptNotifyServer(sl_802154_short_addr_t nodeId,
+                                     uint8_t endpoint,
+                                     bool delay)
+{
+  serverNodeId = nodeId;
+  serverEndpoint = endpoint;
+  errors = 0;
+  waitingForResponse = false;
+  otaPrintln("Setting OTA Server to 0x%04X (from Image notify)", serverNodeId);
+
+  if (!delay) {
+    adaptivEuiLookupPending = false;
+    euiLookup();
+    return;
+  }
+
+  {
+    uint16_t delaySeconds = adaptivRandomDelaySeconds(ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S);
+    otaPrintln("Image notify: contacting OTA server in %d s", delaySeconds);
+    // The tick handler calls euiLookup() when this expires.
+    recordUpgradeStatus(BOOTLOAD_STATE_GET_SERVER_EUI);
+    adaptivEuiLookupPending = true;
+    setTimer((uint32_t)delaySeconds * MILLISECOND_TICKS_PER_SECOND);
+  }
+}
+
+// Applies the same payload checks as imageNotifyParse() to a broadcast Image
+// Notify received while no OTA server is known: returns false if the payload
+// is invalid, the manufacturer ID or image type (when present) don't match
+// ours, the version (when present) equals the one we are already running, or
+// we lose the query jitter draw (QueryJitter < 100 means only that percentage
+// of matching devices should respond - lets the server throttle a rollout).
+// 'buffer' / 'index' point to the start of the Image Notify payload, as for
+// imageNotifyParse().
+static bool adaptivBroadcastImageNotifyAccepted(uint8_t* buffer,
+                                                uint8_t index,
+                                                uint8_t length)
+{
+  sl_zigbee_af_ota_image_id_t myId;
+  uint8_t payloadType = sl_zigbee_af_get_int8u(buffer, index, length);
+  uint8_t queryJitter = sl_zigbee_af_get_int8u(buffer, index + 1, length);
+  index += 2;
+
+  sl_zigbee_af_ota_client_version_info_cb(&myId, NULL);
+
+  if (payloadType > IMAGE_NOTIFY_LAST_VALID_TYPE
+      || queryJitter < 1 || queryJitter > 100
+      || length != imageNotifyPayloadLengths[payloadType]) {
+    otaPrintln("%s %s: invalid payload", "Ignoring", "Image notify command");
+    return false;
+  }
+
+  if (payloadType >= IMAGE_NOTIFY_MANUFACTURER_ONLY_TYPE) {
+    uint16_t manufacturerId = sl_zigbee_af_get_int16u(buffer, index, length);
+    index += 2;
+    if (manufacturerId != myId.manufacturerId) {
+      otaPrintln("%s %s due to non-matching manufacturer ID",
+                 "Ignoring",
+                 "Image notify command");
+      return false;
+    }
+  }
+
+  if (payloadType >= IMAGE_NOTIFY_MFG_AND_IMAGE_TYPE) {
+    uint16_t imageTypeId = sl_zigbee_af_get_int16u(buffer, index, length);
+    index += 2;
+    if (imageTypeId != myId.imageTypeId) {
+      otaPrintln("%s %s due to non-matching image type ID",
+                 "Ignoring",
+                 "Image notify command");
+      return false;
+    }
+  }
+
+  if (payloadType >= IMAGE_NOTIFY_FULL_VERSION_TYPE) {
+    uint32_t version = sl_zigbee_af_get_int32u(buffer, index, length);
+    if (version == myId.firmwareVersion) {
+      otaPrintln("%s %s due to matching firmware version",
+                 "Ignoring",
+                 "Image notify command");
+      return false;
+    }
+  }
+
+  if (queryJitter < 100) {
+    uint8_t random = (((uint8_t)sl_zigbee_get_pseudo_random_number()) % 100) + 1;
+    if (random > queryJitter) {
+      otaPrintln("%s %s, Rx'd Jitter (0x%02X), Picked Jitter (0x%02X)",
+                 "Ignoring",
+                 "Image notify command",
+                 queryJitter,
+                 random);
+      return false;
+    }
+  }
+
+  return true;
+}
+#endif // ADAPTIV_LIGHT
 
 static void startDownload(uint32_t newVersion)
 {
@@ -1664,6 +1899,11 @@ static void sendMessage(uint8_t cmdId, uint8_t upgradeEndStatus, uint32_t timer)
 static void queryNextImage(sli_zigbee_send_next_query_state_t sendQuery,
                            bool queryErrorOccurred)
 {
+#ifdef ADAPTIV_LIGHT
+  // Every path that sends the query, or replaces the pending timer
+  // (e.g. a query response arriving), comes through here.
+  adaptivDelayedQueryPending = false;
+#endif // ADAPTIV_LIGHT
   recordUpgradeStatus(BOOTLOAD_STATE_QUERY_NEXT_IMAGE);
 
   if (serverNodeId == SL_ZIGBEE_UNKNOWN_NODE_ID) {
