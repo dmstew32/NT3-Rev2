@@ -86,6 +86,14 @@ void occ_sensor_init_task(taskParm_t parm0, taskParm_t parm1)
         present_local_state = eOCCUPIED_OCCUPIED_ON_DT;
         hal_start_occ_sensor();
         set_occupied_attribute(true);
+        if(eDAINTREE_NWK == get_present_network())
+        {
+           // The join set level 204 before the nwk was known (no mapping, 80%).
+           // On Daintree 204 maps to 64%, so the next re-apply (color change,
+           // occupancy wake to the on level) would drop the light.  Set the
+           // level in Daintree terms: 255 = max trim, also saved as the on level.
+           move_to_level_onoff(light_level_ceiling(), 0);
+        }
         sl_zigbee_app_debug_println("OCC  occ_sensor_init_task for  eDAINTREE, eUNKNOWN_NWK");
 
      }
