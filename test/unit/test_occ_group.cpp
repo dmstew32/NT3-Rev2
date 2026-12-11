@@ -496,6 +496,83 @@ TEST_F(OccGroup, SyncingToATimeWellOutsideTheWindowStillRefreshesLater)
     EXPECT_EQ(OCC_KEEPALIVE_REFRESH, out[0].reason);
 }
 
+// Occupancy after this period's refresh: the rest of the group has synced to a short
+// time and would dim, so it is told once.
+TEST_F(OccGroup, OccupancyAfterTheRefreshTellsTheGroupOnce)
+{
+    l.dim_ms = 30000; l.off_ms = 30000;
+    occ_group_init(&l.g, &l.ops, now);
+    run_for(23000);                                    // our refresh went out
+    ASSERT_EQ(1u, out.size());
+    for(int i = 0; i < 40; i++)                        // someone moves for 3 s
+    {
+        occ_group_on_occupancy(&l.g, now);
+        run_for(75);
+    }
+    ASSERT_EQ(2u, out.size());
+    EXPECT_EQ(OCC_KEEPALIVE_REFRESH, out[1].reason);
+    EXPECT_EQ(OCC_GROUP_ON, out[1].state);
+    EXPECT_EQ(30u, out[1].time_s);
+    EXPECT_TRUE(l.moves.empty());
+}
+
+TEST_F(OccGroup, OccupancyAfterAReceivedRefreshTellsTheGroupBeforeItExpires)
+{
+    l.dim_ms = 30000; l.off_ms = 30000;
+    occ_group_init(&l.g, &l.ops, now);
+    backoff_fraction = 100;                            // the longest backoff
+    run_for(22400);
+    occ_group_rx_keepalive(&l.g, now, 7, OCC_GROUP_ON, OCC_KEEPALIVE_REFRESH);
+    run_for(6000);                                     // the group has 1 s left
+    uint32_t t = now;
+    occ_group_on_occupancy(&l.g, now);
+    run_for(3000);
+    ASSERT_EQ(1u, out.size());
+    EXPECT_LE(out[0].at - t, 600u);
+    EXPECT_EQ(30u, out[0].time_s);
+}
+
+TEST_F(OccGroup, OccupancyAfterOurTimerExpiredTellsTheGroupAtOnce)
+{
+    l.dim_ms = 30000; l.off_ms = 30000;
+    occ_group_init(&l.g, &l.ops, now);
+    backoff_fraction = 100;
+    run_for(22400);
+    occ_group_rx_keepalive(&l.g, now, 7, OCC_GROUP_ON, OCC_KEEPALIVE_REFRESH);
+    run_for(8000);                                     // expired, dim command waiting for its backoff
+    ASSERT_TRUE(out.empty());
+    occ_group_on_occupancy(&l.g, now);
+    run_for(75);
+    ASSERT_EQ(1u, out.size());
+    EXPECT_TRUE(out[0].keepalive);
+    EXPECT_TRUE(l.moves.empty());
+}
+
+TEST_F(OccGroup, OccupancyBeforeOurRefreshGoesOutSendsNothing)
+{
+    l.dim_ms = 30000; l.off_ms = 30000;
+    occ_group_init(&l.g, &l.ops, now);
+    backoff_fraction = 100;                            // ours goes out 5 s into the window
+    run_for(24000);
+    occ_group_on_occupancy(&l.g, now);
+    run_for(10000);
+    EXPECT_TRUE(out.empty());
+}
+
+TEST_F(OccGroup, AnotherLightTellingTheGroupFirstCancelsOurs)
+{
+    l.dim_ms = 30000; l.off_ms = 30000;
+    occ_group_init(&l.g, &l.ops, now);
+    run_for(23000);
+    ASSERT_EQ(1u, out.size());
+    backoff_fraction = 100;
+    occ_group_on_occupancy(&l.g, now);
+    run_for(150);
+    occ_group_rx_keepalive(&l.g, now, 30, OCC_GROUP_ON, OCC_KEEPALIVE_REFRESH);
+    run_for(5000);
+    EXPECT_EQ(1u, out.size());
+}
+
 TEST_F(OccGroup, WorksAcrossTheMillisecondClockWrap)
 {
     now = 0xFFFFFFFFu - 10 * MIN_MS;
@@ -831,6 +908,35 @@ TEST(OccGroupSim, OneOccupiedLightKeepsTheWholeGroupOn)
     double per_period = (double)total / runs / 6.0;    // 3 h = 6 dim periods
     printf("      20 lights, one occupied, 3 h: %.2f multicasts per 30 min dim period\n", per_period);
     EXPECT_LE(per_period, 3.0);
+}
+
+// Someone sitting fairly still, seen by one light every 5-25 s: less than the 30 s
+// timeout, so the group must not dim.  (Before the fix it did whenever the only
+// occupancy near the end of the timer came after the refresh.)
+TEST(OccGroupSim, OccupancyAfterTheRefreshDoesNotLetTheGroupDim)
+{
+    int runs = 20, total = 0;
+    for(int seed = 1; seed <= runs; seed++)
+    {
+        Sim s(20, 900 + seed, 30000, 30000);
+        std::mt19937 gaps(seed);
+        uint32_t start = s.now, next = start + 20000;
+        auto occ = [&](int i, uint32_t t)
+        {
+            if((7 != i) || ((int32_t)(t - next) < 0)) { return false; }
+            next = t + 5000 + gaps() % 20001;
+            return true;
+        };
+        s.run_to(start + 60 * MIN_MS, occ);
+        for(const Light &l : s.lights)
+        {
+            EXPECT_TRUE(l.moves.empty()) << "light " << l.id << " moved, seed " << seed;
+        }
+        total += (int)s.all_sent.size();
+    }
+    double per_period = (double)total / runs / 120.0;  // 1 h = 120 dim periods
+    printf("      20 lights, one occupied, 30 s timeout: %.2f multicasts per 30 s\n", per_period);
+    EXPECT_LE(per_period, 5.0);                        // 4.1 before the fix too
 }
 
 TEST(OccGroupSim, OccupancyWhileOffWakesEveryoneWithinASecond)

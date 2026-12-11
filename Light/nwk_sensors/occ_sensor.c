@@ -41,8 +41,10 @@ occupancy_sensor_info_t occupancy_sensor_info = {0};
 static bool allow_occupancy_sensor_control = true;
 static bool occupancy_sensor_initialized = false;
 
-// Adaptiv grouped lights: group occupancy, see occ_group.h
+// Adaptiv lights: group occupancy, see occ_group.h.  A light that is not in a
+// group runs the same states and timers on its own and sends nothing.
 static occ_group_t occ_group;
+static bool solo_wake = false;            // not in a group: a wake to carry out here
 static uint8_t switch_level = DEFAULT_MAX_LIGHT_LEVEL;   // occupancy wakes to the last level set from a switch
 static uint32_t off_time_stamp = 0UL;                    // OFF entered, or last occupancy during a switch-off hold
 
@@ -327,6 +329,12 @@ static bool grp_send_keepalive(void *ctx, uint16_t time_s, occ_group_state_t sta
                                occ_keepalive_reason_t reason, uint8_t level)
 {
   (void)ctx;
+  if(!device_is_in_a_group())
+  {
+     // Nobody to tell.  A wake turns this light on, see adaptiv_sample().
+     solo_wake = (OCC_KEEPALIVE_WAKE == reason);
+     return(true);
+  }
   if(global_ac_quiet_active())
   {
      // Not sent, but carried on as if it were: this light runs on its own.  A wake
@@ -345,7 +353,7 @@ static bool grp_send_keepalive(void *ctx, uint16_t time_s, occ_group_state_t sta
 static bool grp_send_level_change(void *ctx, occ_group_state_t state, uint8_t level)
 {
   (void)ctx;
-  if(global_ac_quiet_active())
+  if(!device_is_in_a_group() || global_ac_quiet_active())
   {
      return(true);     // Not sent: this light changes on its own timer
   }
@@ -366,7 +374,8 @@ static uint32_t grp_random_ms(void *ctx, uint32_t max_ms)
 static bool grp_broadcast_traffic_heavy(void *ctx)
 {
   (void)ctx;
-  return(BROADCASTING_HEAVY == broadcast_monitor_get_traffic());
+  // Not in a group: nothing is sent, so nothing to hold
+  return(device_is_in_a_group() && (BROADCASTING_HEAVY == broadcast_monitor_get_traffic()));
 }
 
 static void grp_woke_from_off(void *ctx)
@@ -432,7 +441,8 @@ static void adaptiv_off_sample(uint32_t now_ms, bool occupied)
      // Past delay time, allow occ trip to turn on lights
      if(occupied)
      {
-        if(em_mode || !is_app_flags_nonvol_set(B_MANUAL_ON_MODE))
+        // Manual on mode waits for a group: until then no switch could turn the light on
+        if(em_mode || !device_is_in_a_group() || !is_app_flags_nonvol_set(B_MANUAL_ON_MODE))
         {
            #if (OCC_PRINT >= 1)
            sl_zigbee_app_debug_println("OCC Sensor tripped while off  <%d>", now_ms);
@@ -489,8 +499,11 @@ static void adaptiv_sample(bool occupied)
      set_occupied_attribute(false);
   }
 
-  if(!device_is_in_a_group())
+  // Manual add to a group: the light ramps up and down until it is added (or times
+  // out, at max).  Occupancy starts after that, with a full timer.
+  if(!device_is_in_a_group() && are_lights_dimming_up_dowm() && is_app_flags_nonvol_set(B_MANUAL_ADD_MODE))
   {
+     occ_group_external_on(&occ_group, now_ms);
      return;
   }
 
@@ -512,7 +525,13 @@ static void adaptiv_sample(bool occupied)
   }
 
   // Timers and sends run all the time (a wake goes out while the light ramps up)
+  solo_wake = false;
   occ_group_tick(&occ_group, now_ms);
+  if(solo_wake)
+  {
+     // Not in a group: no multicast to come back, so go on now
+     occ_group_rx_own_keepalive(&occ_group, now_ms, get_unoccupied_delay(), OCC_GROUP_ON, OCC_KEEPALIVE_WAKE);
+  }
 
   if(OCC_GROUP_MID == occ_group_state(&occ_group))
   {
@@ -521,8 +540,8 @@ static void adaptiv_sample(bool occupied)
   }
 }
 
-// The light was just put on at the max trim level (group config change, Adaptiv
-// network): the group state goes to ON with a full timer, the same as an external
+// The light was just put on at the max trim level (group or global config change,
+// Adaptiv network): the group state goes to ON with a full timer, the same as an external
 // on cmd, whatever it was (OFF, MID, or ON part way through the timer).  Needed
 // because a light that stays at mid when unoccupied (min level not 0, EM mode)
 // is not seen as turned on by adaptiv_off_sample().  Sends nothing: a group
@@ -532,7 +551,7 @@ void occ_sensor_on_at_max(void)
   uint32_t now_ms = get_time_ms();
 
   if((eADAPTIV_NWK != get_present_network()) || !occupancy_sensor_initialized ||
-     !device_is_in_a_group() || (0 == get_unoccupied_delay()) ||
+     (0 == get_unoccupied_delay()) ||
      is_app_flags_nonvol_set(B_DISABLE_OCC_SENSOR))
   {
      return;   // occupancy is not controlling this light
