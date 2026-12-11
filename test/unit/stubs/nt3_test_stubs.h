@@ -350,6 +350,9 @@ uint8_t hal_get_dim_pwm_255(void);
 #endif
 void fill_in_apsFrame(sl_zigbee_af_cluster_command_t *cmd, sl_zigbee_aps_frame_t *apsFrame);
 void occ_sensor_set_switch_level(uint8_t level);
+void occ_sensor_on_at_max(void);
+uint8_t light_level_ceiling(void);
+void dim_lights_up_down_end_at_max(uint16_t cycles, uint16_t ramp_Dsecs);
 sl_zigbee_af_status_t sl_zigbee_af_write_manufacturer_specific_server_attribute(uint8_t endpoint, uint16_t cluster,
                                                                                 sl_zigbee_af_attribute_id_t attributeID,
                                                                                 uint16_t manufacturerCode, uint8_t *dataPtr,

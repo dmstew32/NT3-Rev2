@@ -12,7 +12,9 @@
  *
  * ON  --dim timeout-->  MID  --off timeout-->  OFF  (no timer)
  *
- * - Occupancy while ON: restart the timer, send nothing.
+ * - Occupancy while ON: restart the timer, send nothing.  Except after this
+ *   period's refresh, when the group is about to expire: send one REFRESH
+ *   keepalive with the new time, or the group would dim with someone in it.
  * - Occupancy while MID/OFF: send a WAKE keepalive after 0-OCC_GROUP_WAKE_BACKOFF_MS
  *   (0: at once, since the whole group waits for it; a light that is already
  *   on when it sees someone sends nothing).  This light does not move yet:

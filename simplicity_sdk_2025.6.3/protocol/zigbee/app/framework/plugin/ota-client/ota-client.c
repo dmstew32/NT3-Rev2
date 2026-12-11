@@ -358,7 +358,7 @@ static sl_zigbee_af_status_t imageNotifyParse(bool broadcast,
 //    no broadcast Match Descriptor discovery is needed.
 //  - The first transmission that follows (IEEE address request and/or
 //    Query Next Image request) is spread out with a random delay.
-#define ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S  120   // 1-120 s before first request
+#define ADAPTIV_NOTIFY_QUERY_DELAY_MAX_S  10    // 1-10 s before first request
 static uint16_t adaptivRandomDelaySeconds(uint16_t maxSeconds);
 static void adaptivAdoptNotifyServer(sl_802154_short_addr_t nodeId,
                                      uint8_t endpoint,

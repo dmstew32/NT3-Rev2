@@ -207,10 +207,23 @@ void occ_group_on_occupancy(occ_group_t *g, uint32_t now_ms)
 
   if(OCC_GROUP_ON == g->state)
   {
-     start_timer(g, now_ms, g->ops->dim_timeout_ms(g->ops->ctx));
+     // This period's refresh already went out, so the rest of the group is about to
+     // expire and will not hear of this occupancy on its own.  (Our own refresh still
+     // pending: nobody has been told yet, nothing to correct.)
+     bool tell_group = g->refresh_checked && (OCC_SEND_REFRESH != g->pending);
+     uint32_t left = occ_group_remaining_ms(g, now_ms);
+
+     start_timer(g, now_ms, g->ops->dim_timeout_ms(g->ops->ctx));   // clears refresh_checked: told once
      if((OCC_SEND_REFRESH == g->pending) || (OCC_SEND_LEVEL_CHANGE == g->pending))
      {
         cancel(g);    // no longer about to expire
+     }
+     if(tell_group && (OCC_SEND_NONE == g->pending))
+     {
+        // Backoff: other lights may see the same person.  Short enough to go out
+        // before the group expires.
+        uint32_t backoff = reply_backoff_ms(g);
+        schedule(g, OCC_SEND_REPLY, now_ms, ((left / 2UL) < backoff) ? (left / 2UL) : backoff);
      }
   }
   else if((OCC_SEND_WAKE != g->pending) && !g->own_wake_sent)

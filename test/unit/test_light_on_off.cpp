@@ -41,6 +41,7 @@ FAKE_VALUE_FUNC(bool, is_app_flags_nonvol_set, uint32_t);
 FAKE_VALUE_FUNC(uint8_t, light_level_map, uint8_t, uint8_t, uint8_t);
 FAKE_VOID_FUNC(move_to_level_onoff, uint8_t, uint16_t);
 FAKE_VOID_FUNC(occ_sensor_set_switch_level, uint8_t);
+FAKE_VOID_FUNC(occ_sensor_on_at_max);
 FAKE_VALUE_FUNC(uint16_t, read_light_level_attribute, sl_zigbee_af_attribute_id_t);
 FAKE_VALUE_FUNC(uint16_t, read_on_off_attribute, uint16_t);
 FAKE_VOID_FUNC(save_adaptiv_unoccupied_delay, uint16_t);
@@ -70,7 +71,7 @@ FAKE_VALUE_FUNC(bool, write_occupancy_sensor_attribute, sl_zigbee_af_attribute_i
 #define FAKES(F) \
   F(addTask) F(removeTask) F(fill_in_apsFrame) F(get_present_light_level) F(get_present_network) F(get_time_ms) \
   F(hal_get_dim_pwm_255) F(has_timed_out) F(init_min_max_silab_levels) F(is_app_flags_nonvol_set) F(light_level_map) \
-  F(move_to_level_onoff) F(occ_sensor_set_switch_level) F(read_light_level_attribute) F(read_on_off_attribute) \
+  F(move_to_level_onoff) F(occ_sensor_set_switch_level) F(occ_sensor_on_at_max) F(read_light_level_attribute) F(read_on_off_attribute) \
   F(save_adaptiv_unoccupied_delay) F(save_adaptiv_unoccupied_delay_to_off) F(set_app_flags_nonvol) F(sl_token_get_data) \
   F(sl_token_set_data) F(sl_zigbee_af_event_init) F(sl_zigbee_af_event_is_scheduled) F(sl_zigbee_af_event_set_active) \
   F(sl_zigbee_af_event_set_delay_ms) F(sl_zigbee_af_event_set_inactive) F(sl_zigbee_af_on_off_cluster_off_cb) \
@@ -181,6 +182,37 @@ TEST_F(LightOnOff, AFlashAtMidReturnsToMid)
     dim_lights_up_down(1, DSECS_HALF_SECS);
     run_flash();
     EXPECT_EQ(51, m_level);
+}
+
+// Group config change
+TEST_F(LightOnOff, AConfigFlashEndsAtMaxAndRestartsOccupancy)
+{
+    dim_lights_up_down_end_at_max(1, DSECS_HALF_SECS);
+    EXPECT_EQ(0u, occ_sensor_on_at_max_fake.call_count);               // Not until the flash ends
+    run_flash();
+    EXPECT_EQ(204, m_level);
+    EXPECT_EQ(1u, occ_sensor_on_at_max_fake.call_count);
+}
+
+TEST_F(LightOnOff, AConfigFlashOnALightThatWasOffTurnsItOn)
+{
+    m_on = 0;
+    dim_lights_up_down_end_at_max(1, DSECS_HALF_SECS);
+    run_flash();
+    EXPECT_EQ(204, m_level);
+    EXPECT_EQ(1, m_on);
+    EXPECT_EQ(0u, sl_zigbee_af_on_off_cluster_off_cb_fake.call_count);
+}
+
+TEST_F(LightOnOff, AFlashAfterAConfigFlashReturnsToThePriorLevel)
+{
+    dim_lights_up_down_end_at_max(1, DSECS_HALF_SECS);
+    run_flash();
+    m_level = 100;
+    dim_lights_up_down(1, DSECS_HALF_SECS);
+    run_flash();
+    EXPECT_EQ(100, m_level);
+    EXPECT_EQ(1u, occ_sensor_on_at_max_fake.call_count);
 }
 
 TEST_F(LightOnOff, StoppingCommissioningFlashesStillGoesToMax)

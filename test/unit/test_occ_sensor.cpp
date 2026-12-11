@@ -28,6 +28,7 @@ FAKE_VOID_FUNC_VARARG(sl_zigbee_app_debug_println, const char *, ...);
 FAKE_VOID_FUNC_VARARG(sl_zigbee_app_debug_print, const char *, ...);
 FAKE_VALUE_FUNC(uint8_t, sl_zigbee_af_next_sequence);
 FAKE_VALUE_FUNC(uint8_t, get_max_light_level);
+FAKE_VALUE_FUNC(uint8_t, light_level_ceiling);
 FAKE_VALUE_FUNC(uint8_t, get_mid_light_level);
 FAKE_VALUE_FUNC(uint8_t, get_min_light_level);
 FAKE_VALUE_FUNC(uint8_t, get_on_light_level);
@@ -50,6 +51,7 @@ FAKE_VOID_FUNC(clear_off_from_switch);
 FAKE_VALUE_FUNC(bool, on_from_switch);
 FAKE_VOID_FUNC(clear_on_from_switch);
 FAKE_VALUE_FUNC(bool, device_is_in_a_group);
+FAKE_VALUE_FUNC(bool, are_lights_dimming_up_dowm);
 FAKE_VALUE_FUNC(uint8_t, get_number_of_multicast_bindings);
 FAKE_VOID_FUNC(get_multicast_info, uint8_t, device_binding_info_t *);
 FAKE_VALUE_FUNC(uint32_t, get_random_number, uint32_t, uint32_t);
@@ -127,7 +129,7 @@ protected:
         RESET_FAKE(get_present_network); RESET_FAKE(move_to_level_onoff); RESET_FAKE(sl_zigbee_af_on_off_cluster_off_cb);
         RESET_FAKE(clear_off_from_switch); RESET_FAKE(clear_on_from_switch); RESET_FAKE(restore_unoccupied_delay);
         RESET_FAKE(dh_enable); RESET_FAKE(global_ac_quiet_active); RESET_FAKE(sl_zigbee_send_multicast); RESET_FAKE(hal_start_occ_sensor); RESET_FAKE(hal_stop_occ_sensor);
-        RESET_FAKE(broadcast_monitor_get_traffic);
+        RESET_FAKE(broadcast_monitor_get_traffic); RESET_FAKE(are_lights_dimming_up_dowm);
         broadcast_monitor_get_traffic_fake.return_val = BROADCASTING_LIGHT;
         FFF_RESET_HISTORY();
         get_present_network_fake.return_val = eADAPTIV_NWK;
@@ -561,13 +563,174 @@ TEST_F(OccSensor, ThreeHoursOffResetsTheWakeLevelToMax)
     EXPECT_EQ(204, m_moves[0].level);
 }
 
-TEST_F(OccSensor, NotGroupedDoesNothing)
+// Group config change: the light was put at max, the group state follows
+TEST_F(OccSensor, PutOnAtMaxRestartsTheTimerAndSendsNothing)
 {
-    m_grouped = false;
-    samples(30 * 60 * 1000, always);
-    samples(30 * 60 * 1000);
+    samples(400 * 1000);                               // 200 s left
+    occ_sensor_on_at_max();
+    m_air.clear(); m_moves.clear();
+    samples(500 * 1000);                               // past the old expiry, before the new one's refresh
     EXPECT_TRUE(m_air.empty());
     EXPECT_TRUE(m_moves.empty());
+    EXPECT_FALSE(is_occ_mid_or_lower());
+}
+
+TEST_F(OccSensor, PutOnAtMaxFromMidIsOnAgain)
+{
+    rx(ZCL_OCCUPANCY_SENSOR_LEVEL_CHANGE_COMMAND_ID, { OCC_GROUP_MID, 51 });
+    ASSERT_TRUE(is_occ_mid_or_lower());
+    occ_sensor_on_at_max();
+    EXPECT_FALSE(is_occ_mid_or_lower());
+    EXPECT_TRUE(m_air.empty());
+}
+
+TEST_F(OccSensor, PutOnAtMaxDoesNothingWhenOccupancyControlIsOff)
+{
+    rx(ZCL_OCCUPANCY_SENSOR_LEVEL_CHANGE_COMMAND_ID, { OCC_GROUP_MID, 51 });
+    m_delay_s = 0;
+    occ_sensor_on_at_max();
+    EXPECT_TRUE(is_occ_mid_or_lower());
+}
+
+// Through the real sensor path: motion after a received refresh is announced
+TEST_F(OccSensor, OccupancyAfterAReceivedRefreshIsMulticast)
+{
+    samples(545 * 1000);                               // 55 s left
+    m_air.clear();
+    rx(ZCL_OCCUPANCY_SENSOR_KEEPALIVE_COMMAND_ID, { 50, 0, OCC_GROUP_ON, OCC_KEEPALIVE_REFRESH, 204 });
+    samples(150, always);
+    samples(1000);
+    ASSERT_EQ(1u, m_air.size());
+    EXPECT_EQ(ZCL_OCCUPANCY_SENSOR_KEEPALIVE_COMMAND_ID, m_air[0].bytes[4]);
+    EXPECT_EQ((std::vector<uint8_t>{ 0x58, 0x02, OCC_GROUP_ON, OCC_KEEPALIVE_REFRESH, 204 }), payload(m_air[0]));
+}
+
+/* ------------------------------------------------- Adaptiv, joined but not in a group */
+TEST_F(OccSensor, NotGroupedDimsThenTurnsOffOnItsOwnAndSendsNothing)
+{
+    m_grouped = false;
+    get_number_of_multicast_bindings_fake.return_val = 0;
+    samples(590 * 1000);                               // the dim delay is 600 s
+    EXPECT_TRUE(m_moves.empty());
+    samples(16 * 1000);
+    ASSERT_EQ(1u, m_moves.size());
+    EXPECT_EQ(51, m_moves[0].level);
+    EXPECT_TRUE(m_offs.empty());
+    samples(310 * 1000);                               // the off delay is 300 s
+    EXPECT_EQ(1u, m_offs.size());
+    EXPECT_EQ(0u, sl_zigbee_send_multicast_fake.call_count);
+}
+
+TEST_F(OccSensor, NotGroupedOccupancyKeepsTheLightOn)
+{
+    m_grouped = false;
+    samples(1500 * 1000, [](uint32_t t) { return 0 == (t / 75) % 4000; });   // every 300 s
+    EXPECT_TRUE(m_moves.empty());
+    EXPECT_TRUE(m_offs.empty());
+    EXPECT_TRUE(m_air.empty());
+}
+
+// No multicast to wait for, whatever the state of the network
+TEST_F(OccSensor, NotGroupedOccupancyTurnsTheLightOnAtOnceFromMidAndFromOff)
+{
+    m_grouped = false;
+    broadcast_monitor_get_traffic_fake.return_val = BROADCASTING_HEAVY;
+    sl_zigbee_af_network_state_fake.return_val = SL_ZIGBEE_NO_NETWORK;
+    samples(606 * 1000);
+    ASSERT_TRUE(is_occ_mid_or_lower());
+    samples(150, always);
+    EXPECT_FALSE(is_occ_mid_or_lower());
+    EXPECT_EQ(204, m_level);
+
+    samples(920 * 1000);
+    ASSERT_EQ(0, m_on);
+    samples(150, always);
+    EXPECT_EQ(1, m_on);
+    EXPECT_EQ(204, m_level);
+    // with a full timer
+    samples(590 * 1000);
+    EXPECT_FALSE(is_occ_mid_or_lower());
+    EXPECT_TRUE(m_air.empty());
+}
+
+TEST_F(OccSensor, NotGroupedFollowsANewDelayAfterAGlobalConfigCommand)
+{
+    m_grouped = false;
+    samples(606 * 1000);
+    ASSERT_TRUE(is_occ_mid_or_lower());
+    m_delay_s = 30; m_off_s = 30;                      // Twitch 1:8, then the config flash ends:
+    occ_sensor_on_at_max();
+    EXPECT_FALSE(is_occ_mid_or_lower());
+    samples(29 * 1000);
+    EXPECT_FALSE(is_occ_mid_or_lower());
+    samples(7 * 1000);
+    EXPECT_TRUE(is_occ_mid_or_lower());
+    samples(36 * 1000);
+    EXPECT_EQ(0, m_on);
+}
+
+TEST_F(OccSensor, NotGroupedWithTheSensorOffStaysOn)
+{
+    m_grouped = false;
+    m_delay_s = 0;
+    samples(1200 * 1000);
+    EXPECT_TRUE(m_moves.empty());
+    EXPECT_TRUE(m_offs.empty());
+}
+
+// Ramping up and down until it is added to a group: occupancy stays out of the way
+TEST_F(OccSensor, ManualAddHoldsOccupancyUntilItEnds)
+{
+    m_grouped = false;
+    m_flags = B_MANUAL_ADD_MODE;
+    are_lights_dimming_up_dowm_fake.return_val = true;
+    samples(1200 * 1000);
+    EXPECT_TRUE(m_moves.empty());
+    EXPECT_TRUE(m_offs.empty());
+
+    m_flags = 0;
+    are_lights_dimming_up_dowm_fake.return_val = false;
+    samples(590 * 1000);                               // full timer from there
+    EXPECT_TRUE(m_moves.empty());
+    samples(16 * 1000);
+    EXPECT_TRUE(is_occ_mid_or_lower());
+}
+
+// No switch can turn it on, so manual on mode only counts once it is in a group
+TEST_F(OccSensor, NotGroupedIgnoresManualOnModeUntilAddedToAGroup)
+{
+    m_grouped = false;
+    m_flags = B_MANUAL_ON_MODE;
+    samples(920 * 1000);
+    ASSERT_EQ(0, m_on);
+    samples(1000, always);
+    EXPECT_EQ(1, m_on);
+
+    m_grouped = true;
+    samples(920 * 1000);
+    ASSERT_EQ(0, m_on);
+    samples(1000, always);
+    EXPECT_EQ(0, m_on);
+}
+
+// The flag alone (left over from a restart) does not stop occupancy
+TEST_F(OccSensor, ManualAddFlagWithoutTheRampDoesNotHoldOccupancy)
+{
+    m_grouped = false;
+    m_flags = B_MANUAL_ADD_MODE;
+    samples(606 * 1000);
+    EXPECT_TRUE(is_occ_mid_or_lower());
+}
+
+TEST_F(OccSensor, AddedToAGroupWhileOffWakesWithTheGroup)
+{
+    m_grouped = false;
+    samples(920 * 1000);
+    ASSERT_EQ(0, m_on);
+    m_grouped = true;
+    rx_wake();
+    EXPECT_EQ(1, m_on);
+    EXPECT_FALSE(is_occ_mid_or_lower());
 }
 
 TEST_F(OccSensor, OccupancyIsIgnoredWhileSuspendedAndTheTimerRestartsAfter)

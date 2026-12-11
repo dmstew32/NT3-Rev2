@@ -50,7 +50,7 @@ The difference matters a lot:
 | | Joined, not grouped | Joined and grouped |
 |---|---|---|
 | Network status LED | red: 2 blinks every 6 s | red off |
-| Adaptiv occupancy control | **none** (sensor runs, LED shows motion) | group occupancy (section 5.3) |
+| Adaptiv occupancy control | same states and timers, for this light only; nothing is sent | group occupancy (section 5.3) |
 | Adaptiv button settings | rejected, except the always-on ones | allowed, sent to the whole group |
 | Adaptiv daylight harvesting | no | yes (if a master and a target are set) |
 | Daintree occupancy | light controls itself, 2 h timeout | sensor only reports, gateway controls the light |
@@ -74,8 +74,8 @@ The difference matters a lot:
 |---|---|---|---|---|---|---|
 | On/off and level commands | – | yes | yes | yes | yes | yes |
 | Level = | output (≤ max) | output (≤ max) | output (≤ max) | **mapped onto min..max** | **mapped onto min..max** | output (≤ max) |
-| Occupancy turns light on/off | yes, local | **no** | yes, group | yes, local (2 h) | **no** (reports only) | **no** |
-| Dim to mid on vacancy | yes | – | yes | no (on/off only) | – | – |
+| Occupancy turns light on/off | yes, local | yes, local | yes, group | yes, local (2 h) | **no** (reports only) | **no** |
+| Dim to mid on vacancy | yes | yes | yes | no (on/off only) | – | – |
 | Occupancy LED (green) | yes | yes | yes | yes | yes | yes |
 | Daylight harvesting | no | no | yes | no | no | no |
 | Button settings (D×n, T×n) | yes | rejected | yes (group) | rejected | rejected | rejected |
@@ -202,7 +202,7 @@ whole group.
 |---|---|
 | Unoccupied delay = 0 (D×9, or a delay write) | Sensor **stopped**. Green off. The light stays where it is; nothing turns it on or off. A stopped sensor reports "occupied". |
 | Firmware version display (`B_DISABLE_OCC_SENSOR`) | Sensor still samples and green follows motion, but occupancy does not control the light, and Adaptiv group messages are ignored. |
-| Adaptiv, not grouped | No occupancy control (green still follows motion). |
+| Adaptiv, manual add mode (ramping up and down) | No occupancy control until it ends; then ON with a full timer. |
 | Daintree, grouped | Sensor only reports; it never turns the light on or off. |
 | Unknown network | No occupancy control. |
 | Short pauses after every level change (Adaptiv) | Occupancy ignored for the transition time + 1 s (2–3 s after on/off commands), so the light's own change is not seen as motion. |
@@ -223,7 +223,7 @@ sensor is off (delay 0) or while the firmware version is displayed.
 
 | Event | What happens |
 |---|---|
-| Motion while ON | Restart own timer. Nothing sent. |
+| Motion while ON | Restart own timer. Nothing sent, unless this period's refresh has already gone out: then the rest of the group is about to dim, so one refresh keepalive is sent with the new time. |
 | Motion while MID or OFF | A **wake** keepalive goes out at once, at the sensor sample that saw the motion (`OCC_GROUP_WAKE_BACKOFF_MS` = 0). Lights that are already on when they see the person send nothing, so usually only the first one or two lights to see someone send a wake. The light that saw the motion does **not** turn on by itself: it goes ON (to the wake level) when its own wake comes back from the stack, the same moment the rest of the group receives it, so the group comes on together. If the stack accepted the wake but it does not come back within 500 ms, the light goes ON anyway. If the wake cannot be sent at all (held or refused, see "Busy network"), the light stays where it is, like the rest of the group; another light that sees the motion will try too. |
 | Near the end of the ON timer (last 60 s, or timeout/4 if shorter) | One light sends a **refresh** keepalive with its remaining time, at a random point in the first 2/3 of that window. Others cancel theirs and sync their timers to it. |
 | A light has more than the margin (window/4, 15 s) more time left than a received refresh | It replies within 0–5 s with its own (longer) time: someone near it is still there. The group syncs to the longer time and stays on. |
@@ -262,6 +262,12 @@ simulated: still about one refresh, one dim and one off per cycle).
 | EM mode, or min level > 0 | Vacancy ends at mid instead of off. |
 | 2-hour delay (D×10) | Temporary: returns to the saved delay on the next on/off command or once the lights are off. |
 | Settle time after off | Occupancy can turn lights on 250 ms after they turned off. |
+
+**Adaptiv, joined but not grouped:** the same states, delays, wake level and
+special cases, for this light alone. It sends nothing, and turns on as soon as it
+sees motion. Global config commands from the Twitch apply as in a group, except
+that manual-on mode is saved but ignored until the light is added to a group (a
+Twitch's group commands couldn't turn it on before that).
 
 ### 5.4 Not joined: local occupancy
 
