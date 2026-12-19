@@ -26,6 +26,7 @@
 #include "light_on_off.h"
 #include "light_sensor.h"
 #include "dh_debug.h"
+#include "occ_diag.h"
 #include "adaptiv_config.h"
 #include "nwk_multicast.h"
 #include "nwk_groups.h"
@@ -337,6 +338,10 @@ bool sl_zigbee_af_pre_command_received_cb(sl_zigbee_af_cluster_command_t *cmd)
           else if(ZCL_ADAPTIV_LUX_DEBUG_COMMAND_ID == cmd->commandId)
           {
               return_status = dh_lux_debug_rx(cmd);
+          }
+          else if(ZCL_ADAPTIV_OCC_DIAG_COMMAND_ID == cmd->commandId)
+          {
+              return_status = occ_diag_rx(cmd);
           }
            break;
         }

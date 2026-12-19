@@ -13,6 +13,7 @@
 #include "occ_sensor.h"
 #include "adaptiv_config.h"
 #include "nwk_utils.h"
+#include "occ_diag.h"
 
 #include "sl_zigbee_debug_print.h"
 
@@ -229,6 +230,7 @@ static void occ_sensor_handler(sl_zigbee_af_event_t *event)
      app_leds_on_bad_occ_sensor();
   }
 
+  occ_diag_on_sample(occ_info.pir_data[index], (bool)occ_info.b_bad_occ_sensor);
   occ_sensor_logic((bool)occ_info.b_occ_detected);
 
   // Set next event
@@ -267,6 +269,11 @@ void hal_start_occ_sensor(void)
      sl_zigbee_af_event_set_active(&occ_sensor_event);
      sl_zigbee_app_debug_println("Occ Sensor ON");
   }
+}
+
+bool hal_is_occ_sensor_running(void)
+{
+  return(sl_zigbee_af_event_is_scheduled(&occ_sensor_event));
 }
 
 // Disable occ sensor for this light

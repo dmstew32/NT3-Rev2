@@ -39,6 +39,7 @@ source:
 - {path: Light/nwk_on_off/light_on_off.c}
 - {path: Light/nwk_sensors/dh_control.c}
 - {path: Light/nwk_sensors/light_sensor.c}
+- {path: Light/nwk_sensors/occ_diag.c}
 - {path: Light/nwk_sensors/occ_sensor.c}
 - {path: Light/tasker/RehTOS.c}
 - {path: Light/tx/tx_packet.c}
@@ -97,6 +98,7 @@ include:
   file_list:
   - {path: dh_control.h}
   - {path: light_sensor.h}
+  - {path: occ_diag.h}
   - {path: occ_sensor.h}
 - path: Light/tasker
   file_list:

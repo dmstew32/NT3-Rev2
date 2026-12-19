@@ -43,6 +43,7 @@ typedef struct
 void hal_init_occ_sensor(void);
 void hal_start_occ_sensor(void);
 void hal_stop_occ_sensor(void);
+bool hal_is_occ_sensor_running(void);
 void hal_get_occ_sensor_info(occ_info_t *occ_information);
 
 

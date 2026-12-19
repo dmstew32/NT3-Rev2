@@ -75,6 +75,7 @@ nt3_test(test_light_sensor test_light_sensor.cpp ${LIGHT}/nwk_sensors/light_sens
 
 # occupancy
 nt3_test(test_occ_group test_occ_group.cpp ${LIGHT}/occupancy/occ_group.c)
+nt3_test(test_occ_diag test_occ_diag.cpp ${LIGHT}/nwk_sensors/occ_diag.c)
 nt3_test(test_occ_sensor test_occ_sensor.cpp ${LIGHT}/nwk_sensors/occ_sensor.c ${LIGHT}/occupancy/occ_group.c
                          ${LIGHT}/nwk_config/nwk_multicast.c)
 
